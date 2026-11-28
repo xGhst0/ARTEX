@@ -78,18 +78,34 @@ avoiding Vast's random host-port mapping, self-signed TLS, and `OPEN_BUTTON_TOKE
   profile via `db.SaveProfile` (API key sealed at rest), so the worker/planner/solver
   pool uses it through the existing `llmpool` — no inference code changes.
 
+### HTTP + session manager (built)
+- `vllmManager` (`server/vllm_manager.go`) tracks bring-ups: `Start` runs
+  `llmhost.Runner.Start` in a goroutine, registers the endpoint as an OpenAI profile
+  on success (tearing the endpoint down if the profile save fails), and keeps the
+  `Session` so `Stop` can end it. State (`starting|ready|failed|stopped`) is guarded
+  and snapshotted for the UI. The Runner is behind the `vllmRunner` interface so the
+  manager's state machine is unit-tested with a fake (ready/registers, bring-up
+  error, register-failure teardown, stop) — no GPU/SSH/network.
+- Routes (`server/vllm_api.go`): `POST /api/llm/vllm` (start — parses the Vast.ai
+  SSH string, validates the model), `GET /api/llm/vllm` (list + status),
+  `DELETE /api/llm/vllm/{id}` (stop).
+
+### UI (built)
+- `web/src/components/vllm-panel.tsx`, mounted as a **vLLM / Vast.ai** tab on
+  System → LLM: local/remote toggle, SSH string + key path, model, `auto|assisted`,
+  `pip|uv`, tensor-parallel / GPU-mem / max-len / ports / API key, a live server
+  list with status badges, and bring-up / stop. Typechecks (`tsc --noEmit`) clean.
+
 ## Not yet wired (final)
 
-- **HTTP endpoint + session manager.** A handler that reads a bring-up request, runs
-  `llmhost.Runner.Start`, calls `RegisterVLLMProfile`, and keeps the `Session` so it
-  can be stopped later; plus restart/health surfacing. Needs a live Linux+GPU or
-  Vast.ai box to verify end to end.
-- **Secrets for connection details.** Seal the Vast.ai SSH string and private-key
-  path with the AES-GCM store (`db/secrets.go`); the profile API key is already
-  sealed by `SaveProfile`.
-- **Config / UI.** A System → LLM → "vLLM / Vast.ai" panel: model, GPU count,
-  `auto|assisted`, pip|uv, the SSH string for remote, and bring-up status + logs
-  (especially in `assisted`).
+- **Persistence across restart.** Bring-ups are tracked in memory; the registered
+  OpenAI profile survives a restart (it is in the DB) but the tunnel/serve process
+  and the handle list do not. Persisting the bring-up request (with the SSH string
+  and key path sealed via `db/secrets.go`) would let ARTEX re-establish a tunnel on
+  boot. The profile API key is already sealed by `SaveProfile`.
+- **Local-path on this host vs the Linux container** — `Plan.Local` runs `vllm serve`
+  on whatever host the server process is on; exposing a UI choice for "ARTEX Docker
+  container vs a separate Linux host" is a refinement.
 
 ## Authorization / safety notes
 
