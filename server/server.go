@@ -30,6 +30,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmhost"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -162,6 +163,10 @@ type Server struct {
 	taskAgentMu sync.Mutex
 	taskAgents  map[string]*taskAgentBundle
 
+	// vllm tracks vLLM/Vast.ai bring-ups (install+serve a model on a Linux host or
+	// a remote GPU box over SSH, then register it as an OpenAI profile).
+	vllm *vllmManager
+
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
 	archiveWake     chan struct{}
@@ -212,6 +217,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.initSetupToken()
 	s.loadPasswordVersion()
 	s.initSideQuestions()
+	// vLLM/Vast.ai bring-up manager: runs the handler and registers healthy
+	// endpoints as OpenAI profiles.
+	s.vllm = newVLLMManager(llmhost.NewRunner(), s.RegisterVLLMProfile)
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
 	// and again on every policy save (saveLLMRetryPolicy).
 	s.applyRetryPolicy()
@@ -1048,6 +1056,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm/profiles", s.pgSaveProfile)
 	mux.HandleFunc("DELETE /api/llm/profiles/{id}", s.pgDeleteProfile)
 	mux.HandleFunc("POST /api/llm/profiles/active", s.pgActivateProfile)
+	// vLLM / Vast.ai bring-up handler
+	mux.HandleFunc("POST /api/llm/vllm", s.vllmStart)
+	mux.HandleFunc("GET /api/llm/vllm", s.vllmList)
+	mux.HandleFunc("DELETE /api/llm/vllm/{id}", s.vllmStop)
 	mux.HandleFunc("GET /api/llm/retry-policy", s.pgGetLLMRetryPolicy)
 	mux.HandleFunc("POST /api/llm/retry-policy", s.pgSaveLLMRetryPolicy)
 	mux.HandleFunc("GET /api/llm/pool", s.pgLLMPoolStatus)

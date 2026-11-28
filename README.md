@@ -91,6 +91,48 @@ does not reset it; the profile order and switch remain persisted.
 The task creation and `PUT /api/tasks/{id}/llm` APIs accept `llm_rotate: true` alongside
 the ordered `llm_profile_ids`. Omitting `llm_rotate` on an update preserves its value.
 
+## Self-hosted models on vLLM / Vast.ai
+
+Beyond pointing a profile at an existing endpoint, ARTEX can **bring up its own
+vLLM server** and register it as an OpenAI-compatible provider — on a local
+Linux + CUDA host, or on a rented GPU box (e.g. Vast.ai) reached over SSH. vLLM
+batches requests, so one server feeds the whole worker/planner/solver pool
+concurrently. vLLM runs on **Linux + CUDA only**; a Windows control machine never
+runs it.
+
+In **System → LLM → vLLM / Vast.ai**:
+
+- **Local** — install (optional) and launch `vllm serve <model>` on the Linux host,
+  then register `http://127.0.0.1:<port>/v1` as an OpenAI profile.
+- **Remote (Vast.ai)** — paste the instance's SSH string (`ssh -p <port> root@<host>`;
+  Vast.ai uses key-only auth). ARTEX brings vLLM up on the box, opens an SSH local
+  port-forward (`-L`), health-checks the endpoint, and registers it — sidestepping
+  Vast's random host-port mapping and self-signed TLS.
+- **Lifecycle** — `assisted` (default; never installs silently) or `auto` (installs
+  vLLM with `pip`/`uv` if missing). Model, GPU count (`--tensor-parallel-size`), GPU
+  memory and context length are set in the panel.
+
+The same flow is available over the API:
+
+```bash
+# Remote bring-up on a Vast.ai box
+curl -s -X POST http://localhost:8787/api/llm/vllm \
+  -H 'Authorization: Bearer <jwt>' -H 'Content-Type: application/json' \
+  -d '{
+    "ssh": "ssh -p 46230 root@1.2.3.4",
+    "key_path": "~/.ssh/id_rsa",
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "lifecycle": "auto",
+    "tensor_parallel": 1
+  }'
+
+curl -s http://localhost:8787/api/llm/vllm   # list bring-ups + status
+```
+
+Once a bring-up reaches **ready**, its endpoint appears as an OpenAI profile you can
+bind to tasks and agents like any other. See
+[docs/LLM-HANDLER.md](docs/LLM-HANDLER.md) for the design and the SSH/tunnel details.
+
 ## Screenshots
 
 | Tasks | Findings |
