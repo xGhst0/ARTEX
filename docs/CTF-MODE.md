@@ -70,21 +70,39 @@ is canonicalised (unknown → empty, so triage infers it at run time).
 Both compile and are unit-tested (`agent/submit_flag_test.go`,
 `agent/solver.go`'s matcher/report path, plus the `ctf` package tests).
 
-## Not yet wired (final integration)
+## Engine dispatch (built)
 
-- **Engine `mode=ctf` dispatch.** The engine builds a planner/worker per run through
-  a server-installed resolver (`Engine.snapshotFor` → `e.resolve`, wired in
-  `server/task_llm.go` with the Manager's provider runtime). CTF mode needs a
-  parallel solver resolver + a single-run `ctfSolveLoop` that builds the matcher
-  from the task's flag fields, runs `Solver.Solve` once, persists the captured flag
-  and marks the task done. That rewires the live task goroutine model and must be
-  verified against a real Postgres + LLM + box, so it is deliberately not landed
-  blind in this phase.
-- Task-create API/UI exposure of the CTF fields (backend plumbing is done).
-- Triage-driven skill loading and model-tier routing (Phase 2).
+A `mode=ctf` task now runs end to end, from creation to flag capture:
 
-These need a live target, Postgres and an LLM to test end to end, so they land with
-their own acceptance runs rather than on top of this phase.
+- **Read path.** `scanTask`/`taskCols` load `mode`/`flag_format`/`flag_hashes`/
+  `ctf_category`, and `server.Task`/`taskFromPG` carry them, so a loaded task knows
+  it is CTF (not just at create time).
+- **Solver resolver.** The per-task agent bundle (`server/task_llm.go`) builds an
+  `agent.Solver` on the worker runtime (same provider chain, transcript, compaction
+  window, proxy, web search). The server installs `Engine.SetSolverResolver`
+  alongside the planner/worker resolver.
+- **One-shot loop.** `Engine.Run` branches on `mode=ctf` to start a single
+  `ctfSolveLoop` (plus the deadline coordinator) instead of the planner + worker
+  pool. `ctfSolveLoop` waits for the runtime, builds the matcher from the task's
+  flag fields, gates tool calls with the task Guard + target scope exactly like a
+  worker, runs `Solver.Solve` once, emits the captured flag as activity and marks
+  the task `done`; a genuine no-flag finish ends `timeout`, a cancelled/paused run
+  is left for resume.
+- **API.** `createTaskReq` accepts `mode`/`flag_format`/`flag_hashes`/`ctf_category`;
+  invalid CTF config returns 400 (`db.ErrCTFConfig`).
+
+Verified by `go build ./...`, `go vet ./...` and the `ctf`/`agent`/`db` unit tests.
+Full end-to-end solving (recon → exploit → flag on a real box) still needs a live
+Postgres + LLM + authorized target to exercise; that is an acceptance run, not a
+code gate.
+
+## Not yet wired (Phase 2+)
+
+- Triage-driven skill loading (`ctf.Classify` is built and tested; it is not yet
+  consulted to load `SKILL.md` playbooks into the solver context).
+- Model-tier routing (cheap tier for recon/parse, strong tier for exploit).
+- Web UI toggle for CTF mode on the task-create form (the API accepts the fields).
+- Multi-flag boxes (the solver ends on the first valid flag today).
 
 ## Scope / authorization
 
