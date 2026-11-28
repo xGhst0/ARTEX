@@ -57,22 +57,39 @@ the OpenAI API on **port 8000** inside the box.
 forwarding over SSH (`-L`) gives ARTEX a clean `http://127.0.0.1:<localPort>/v1`,
 avoiding Vast's random host-port mapping, self-signed TLS, and `OPEN_BUTTON_TOKEN`.
 
-## Not yet wired (integration)
+### `llmhost/` package (execution engine — built, tested)
+- `Commander` abstracts process execution (`Run` to completion / `Start` long-lived)
+  so the orchestration is unit-tested with a fake; `ExecCommander` is the `os/exec`
+  implementation.
+- `Runner.Start(ctx, Plan)` runs the bring-up and returns a healthy `Session`:
+  - **remote:** `ssh … sh -c '<RemoteScript>'` brings vLLM up on the box, then a
+    long-lived `ssh -N -L localPort:127.0.0.1:remotePort` tunnel, then
+    `vllm.WaitReady` on `http://127.0.0.1:localPort/v1`;
+  - **local:** `sh -c '<EnsureScript>'` then `vllm serve …` as the owned process,
+    health-checked on its own host/port.
+- `Session.Stop()` kills the tunnel (remote) or serve process (local).
+- `Session.Profile` is a `ProfileSpec{Name, Format:"openai", BaseURL, Model, APIKey}`.
+- Tests (fake `Commander` + httptest health server) assert bring-up precedes the
+  tunnel, health is polled, the profile is correct, and Stop tears down — covering
+  both remote and local without a GPU, SSH or network.
 
-- **Execution.** Spawn `ssh` (tunnel + bring-up) via `os/exec` and manage the
-  processes; poll `vllm.WaitReady`; on failure in `assisted` mode surface the step
-  and log. The command/arg construction is done and tested; only the spawning is
-  left, and it needs a real Linux/GPU/box to verify.
-- **Profile registration.** Once healthy, create (or update) an OpenAI-format LLM
-  profile pointing at the local base URL, so the worker/planner/solver pool uses it
-  through the existing `llmpool`. No inference code changes.
-- **Secrets.** Seal the Vast.ai SSH string, private-key path, and any vLLM API key
-  with the existing AES-GCM store (`db/secrets.go`), like other credentials.
+### Registration (built)
+- `Server.RegisterVLLMProfile(ProfileSpec)` persists the endpoint as an OpenAI-format
+  profile via `db.SaveProfile` (API key sealed at rest), so the worker/planner/solver
+  pool uses it through the existing `llmpool` — no inference code changes.
+
+## Not yet wired (final)
+
+- **HTTP endpoint + session manager.** A handler that reads a bring-up request, runs
+  `llmhost.Runner.Start`, calls `RegisterVLLMProfile`, and keeps the `Session` so it
+  can be stopped later; plus restart/health surfacing. Needs a live Linux+GPU or
+  Vast.ai box to verify end to end.
+- **Secrets for connection details.** Seal the Vast.ai SSH string and private-key
+  path with the AES-GCM store (`db/secrets.go`); the profile API key is already
+  sealed by `SaveProfile`.
 - **Config / UI.** A System → LLM → "vLLM / Vast.ai" panel: model, GPU count,
-  `auto|assisted`, pip|uv, and the SSH string for remote; status + logs for the
-  bring-up (especially in `assisted`).
-- **Local path.** The same `BringUp` run against `localhost` (or inside the Linux
-  container) instead of over SSH, for a GPU on the ARTEX host.
+  `auto|assisted`, pip|uv, the SSH string for remote, and bring-up status + logs
+  (especially in `assisted`).
 
 ## Authorization / safety notes
 

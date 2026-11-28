@@ -33,17 +33,7 @@ func (b BringUp) logPath() string {
 func (b BringUp) RemoteScript() string {
 	serve := b.Serve.ServeCommandString()
 	log := shellQuote(b.logPath())
-	install := shellJoin(vllm.InstallCommand(b.Installer))
-	detect := shellJoin(vllm.DetectCommand())
-
-	var ensure string
-	switch b.Lifecycle {
-	case vllm.Auto:
-		ensure = fmt.Sprintf("if ! %s >/dev/null 2>&1; then %s; fi", detect, install)
-	default: // Assisted
-		ensure = fmt.Sprintf("if ! %s >/dev/null 2>&1; then echo 'vllm not installed (assisted mode: install it or switch to auto)' >&2; exit 3; fi", detect)
-	}
-
+	ensure := vllm.EnsureScript(b.Installer, b.Lifecycle)
 	launch := fmt.Sprintf("nohup %s > %s 2>&1 & echo \"vllm pid $!\"", serve, log)
 	return ensure + "\n" + launch
 }
@@ -62,16 +52,8 @@ func (b BringUp) RemotePort() int {
 	return vllm.DefaultPort
 }
 
-// shellJoin / shellQuote mirror the vllm package's quoting so vastai can build
-// composite remote commands without exporting those helpers.
-func shellJoin(argv []string) string {
-	parts := make([]string, len(argv))
-	for i, a := range argv {
-		parts[i] = shellQuote(a)
-	}
-	return strings.Join(parts, " ")
-}
-
+// shellQuote mirrors the vllm package's quoting so vastai can build composite
+// remote commands without exporting that helper.
 func shellQuote(s string) string {
 	if s == "" {
 		return "''"

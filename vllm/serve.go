@@ -148,6 +148,18 @@ func DetectCommand() []string {
 	return []string{"python", "-c", "import vllm"}
 }
 
+// EnsureScript is a POSIX-sh snippet that makes sure vLLM is present before a
+// launch. In Auto it installs vLLM when missing; in Assisted a missing vLLM is a
+// hard error (exit 3) so the operator sees the gap and chooses rather than a
+// silent install. Shared by the local and remote (SSH) bring-up paths.
+func EnsureScript(i Installer, lc Lifecycle) string {
+	detect := shellJoin(DetectCommand())
+	if lc == Auto {
+		return fmt.Sprintf("if ! %s >/dev/null 2>&1; then %s; fi", detect, shellJoin(InstallCommand(i)))
+	}
+	return fmt.Sprintf("if ! %s >/dev/null 2>&1; then echo 'vllm not installed (assisted mode: install it or switch to auto)' >&2; exit 3; fi", detect)
+}
+
 // shellJoin renders argv as a POSIX shell line, single-quoting any token that
 // needs it. Minimal but correct for the values vLLM takes (model ids, numbers,
 // flags); an embedded single quote is escaped the POSIX way.
