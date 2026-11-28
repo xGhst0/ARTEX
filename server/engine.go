@@ -158,6 +158,9 @@ type Engine struct {
 	// (for example an exhausted failover chain) — there is no global-pair fallback.
 	resolve              func(t *Task) (*agent.Planner, *agent.Worker)
 	resolveAuthoritative bool
+	// solverResolve returns the CTF solver for a task (nil when its runtime is not
+	// available). Wired by the server; only ctf-mode tasks use it.
+	solverResolve func(t *Task) *agent.Solver
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
@@ -813,6 +816,18 @@ func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner,
 	e.resolveAuthoritative = true
 }
 
+// SetSolverResolver installs the per-task CTF solver resolver (wired by the
+// server). nil result means the task's runtime is not available yet.
+func (e *Engine) SetSolverResolver(fn func(t *Task) *agent.Solver) { e.solverResolve = fn }
+
+// solverFor returns the CTF solver for a task, or nil when unavailable.
+func (e *Engine) solverFor(t *Task) *agent.Solver {
+	if e.solverResolve == nil {
+		return nil
+	}
+	return e.solverResolve(t)
+}
+
 // snapshotFor returns the planner/worker a task should run on, from the task-router
 // resolver. nil,nil means the task is deliberately unavailable (e.g. an exhausted
 // failover chain); there is no global-pair fallback.
@@ -853,6 +868,21 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
 		e.deleteMu.RUnlock()
 		t.Notify() // already running — just nudge a planning round
+		return
+	}
+	// CTF mode runs one single-shot solver routine instead of the planner +
+	// worker-pool loop: one agent conversation takes the box to a flag. No planner
+	// round, no worker pool, no dual-graph write-back.
+	if t.Mode == "ctf" {
+		rt := e.registerTaskRoutines(ctx, t.ID, 1)
+		e.deleteMu.RUnlock()
+		if rt == nil {
+			e.started.Delete(t.ID)
+			return
+		}
+		e.touch(t.ID)
+		runTaskRoutine(rt, func(loopCtx context.Context) { e.ctfSolveLoop(loopCtx, t) })
+		e.startDeadlineCoordinator(ctx, t)
 		return
 	}
 	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)

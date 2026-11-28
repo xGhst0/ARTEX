@@ -29,6 +29,7 @@ type taskAgentBundle struct {
 	pl             *agent.Planner
 	wk             *agent.Worker
 	main           *agent.MainAgent
+	solver         *agent.Solver // CTF-mode single-run solver (built lazily; nil for pentest use)
 }
 
 type llmAuditProfile struct {
@@ -842,9 +843,16 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetFactTraffic(s.m.traffic)
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work: real-time course correction on running work by a human
+	// CTF solver: runs a whole box in one conversation (no planner/dual-graph). It
+	// rides the worker runtime (same provider chain, transcript, compaction window,
+	// proxy and web search) so a ctf task routes its LLM exactly like a worker.
+	solver := agent.NewSolver(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
+	solver.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	solver.SetWebSearch(s.webSearchFor("worker"))
+	solver.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main, solver: solver,
 	}
 	s.taskAgents[t.ID] = bundle
 	return bundle

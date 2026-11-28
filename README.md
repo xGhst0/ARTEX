@@ -214,6 +214,54 @@ worker remains confined to the intent it claimed.
 
 ---
 
+## CTF mode
+
+A task can run in **CTF mode** (`mode: "ctf"`) instead of the default dual-graph
+pentest exploration. CTF mode targets a single box and captures its flag(s) in the
+least wall-clock time and the fewest tokens — ideal for CTF platforms and lab boxes
+you are authorized to attack.
+
+Where the pentest engine splits a goal into intents and re-plans between every
+worker step, CTF mode runs a single **solver** agent that executes the whole kill
+chain — recon → enumerate → exploit → privesc → read flag — in **one conversation**,
+then submits the flag through a deterministic `submit_flag` tool. No planner round
+per step, no dual-graph write-back: one agent run instead of ~1 LLM call per step.
+
+- **Flag validation is deterministic.** A task carries a `flag_format` regex and/or
+  `flag_hashes` (md5/sha1/sha256 known-answer hashes). `submit_flag` validates a
+  candidate with no LLM round; the first valid flag ends the box. A finish with no
+  flag ends `timeout`.
+- **Triage-driven playbooks.** Before the run, the box is triaged from an optional
+  `ctf_category` hint (`web｜pwn｜crypto｜rev｜forensics｜recon｜misc`) and only the
+  matching `skills/ctf-*` playbook(s) are loaded into the solver's context — small
+  context, lower token cost.
+- **Same brakes as pentest.** The solver runs under the task Guard, target scope,
+  egress governor, and the executor privilege drop; token/turn budgets and the task
+  deadline bound the worst case.
+
+Create a CTF task through the API with the CTF fields, for example:
+
+```bash
+curl -s -X POST http://localhost:8787/api/tasks \
+  -H 'Authorization: Bearer <jwt>' -H 'Content-Type: application/json' \
+  -d '{
+    "description": "HTB-style retired box",
+    "goal": "Capture the flag on 10.10.10.5",
+    "mode": "ctf",
+    "flag_format": "flag\\{[^}]+\\}",
+    "ctf_category": "web"
+  }'
+```
+
+See [docs/CTF-MODE.md](docs/CTF-MODE.md) for the architecture, the data model, and
+what is built vs. deferred.
+
+> **Authorized targets only.** CTF mode is for CTF events and lab boxes you own or
+> are explicitly permitted to attack — the same rules of engagement as the rest of
+> ARTEX (see [License and disclaimer](#license-and-disclaimer)).
+
+---
+
 ## Features
 
 ### Evidence, not chat logs
