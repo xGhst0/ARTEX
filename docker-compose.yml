@@ -33,6 +33,13 @@ services:
     # or file capability may raise them back to root.
     security_opt:
       - "no-new-privileges:true"
+    # CTF VPN (docs/VPN.md): OpenVPN needs NET_ADMIN and the TUN device to bring up
+    # tun0. Uncomment these two blocks to use the VPN handler. no-new-privileges
+    # above stays in force — NET_ADMIN is a capability grant, not setuid escalation.
+    # cap_add:
+    #   - NET_ADMIN
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
     depends_on:
       postgres:
         condition: service_healthy
