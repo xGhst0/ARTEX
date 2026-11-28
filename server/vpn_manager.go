@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,18 +29,20 @@ const (
 // One connection at a time, so a fixed port is fine.
 const vpnMgmtPort = 17771
 
-// ErrVPNDangerousConfig reports that an uploaded .ovpn carries script directives
-// (up/down/… with script-security 2) that OpenVPN would run as root.
-var ErrVPNDangerousConfig = errors.New("vpn config contains script directives that run as root")
+// ErrVPNDangerousConfig reports that an uploaded config carries directives that
+// run commands as root (OpenVPN up/down under script-security 2, or WireGuard
+// PreUp/PostUp/…).
+var ErrVPNDangerousConfig = errors.New("vpn config contains directives that run as root")
 
-// vpnStatusReader queries a running OpenVPN's management interface. Behind an
-// interface so the manager is testable without a socket.
+// vpnStatusReader queries a running VPN for its state. Behind an interface so the
+// manager is testable without a socket or the wg binary.
 type vpnStatusReader interface {
 	State(ctx context.Context) (vpn.State, error)
 }
 
 // vpnConn is the one active (or last) connection.
 type vpnConn struct {
+	Kind      vpn.Kind
 	Name      string // uploaded filename (display)
 	Remote    string
 	Proto     string
@@ -48,74 +51,109 @@ type vpnConn struct {
 	LocalIP   string
 	Err       string
 	StartedAt int64
-	proc      llmhost.Process
+	proc      llmhost.Process // OpenVPN only; nil for WireGuard
+	cfgPath   string
 	cancel    context.CancelFunc
 }
 
-// vpnManager runs a single OpenVPN client (the CTF VPN) and tracks its status.
+// vpnManager runs a single VPN (OpenVPN or WireGuard) and tracks its status.
 type vpnManager struct {
 	mu        sync.Mutex
 	cmd       llmhost.Commander
 	dataDir   string
-	newReader func(port int) vpnStatusReader
+	newReader func(conn *vpnConn) vpnStatusReader
 	now       func() int64
-	pollEvery time.Duration // status poll interval (default 2s)
+	pollEvery time.Duration
 	active    *vpnConn
 }
 
 func newVPNManager(cmd llmhost.Commander, dataDir string) *vpnManager {
-	return &vpnManager{
+	m := &vpnManager{
 		cmd:       cmd,
 		dataDir:   dataDir,
-		newReader: func(port int) vpnStatusReader { return &ovpnMgmtReader{port: port} },
 		now:       func() int64 { return time.Now().Unix() },
 		pollEvery: 2 * time.Second,
 	}
+	m.newReader = func(conn *vpnConn) vpnStatusReader {
+		if conn.Kind == vpn.KindWireGuard {
+			return &wgShowReader{iface: vpn.WGInterfaceName(conn.cfgPath)}
+		}
+		return &ovpnMgmtReader{port: vpnMgmtPort}
+	}
+	return m
 }
 
 func (m *vpnManager) vpnDir() string { return filepath.Join(m.dataDir, "vpn") }
 
-// Start writes the uploaded config, refuses it if it carries script directives
-// (unless allowScripts), tears down any existing connection, launches OpenVPN,
-// and begins watching its status. filename is for display only; the config is
-// always written to a fixed safe path.
+// Start inspects and writes the uploaded config, refuses it if it carries
+// root-executing directives (unless allowScripts), tears down any existing
+// connection, launches the VPN (OpenVPN process, or `wg-quick up`), and begins
+// watching status. filename is for display and to pick the kind; the config is
+// written to a fixed safe path.
 func (m *vpnManager) Start(configData []byte, filename string, allowScripts bool) (vpnStatusDTO, error) {
-	info := vpn.InspectConfig(configData)
-	if len(info.Dangerous) > 0 && !allowScripts {
-		return vpnStatusDTO{}, fmt.Errorf("%w: %s", ErrVPNDangerousConfig, strings.Join(info.Dangerous, ", "))
+	kind := vpn.DetectKind(configData, filename)
+
+	var dangerous []string
+	conn := &vpnConn{Kind: kind, Status: vpnConnecting, StartedAt: m.now()}
+	if kind == vpn.KindWireGuard {
+		wi := vpn.InspectWG(configData)
+		dangerous = wi.Dangerous
+		conn.Remote, conn.Proto, conn.LocalIP = wi.Endpoint, "udp", wi.Address
+	} else {
+		oi := vpn.InspectConfig(configData)
+		dangerous = oi.Dangerous
+		conn.Remote, conn.Proto, conn.Port = oi.Remote, oi.Proto, oi.Port
 	}
+	if len(dangerous) > 0 && !allowScripts {
+		return vpnStatusDTO{}, fmt.Errorf("%w: %s", ErrVPNDangerousConfig, strings.Join(dangerous, ", "))
+	}
+
 	if err := os.MkdirAll(m.vpnDir(), 0o700); err != nil {
 		return vpnStatusDTO{}, err
 	}
-	cfgPath := filepath.Join(m.vpnDir(), "active.ovpn")
-	if err := os.WriteFile(cfgPath, configData, 0o600); err != nil {
+	ext := ".ovpn"
+	if kind == vpn.KindWireGuard {
+		ext = ".conf"
+	}
+	conn.cfgPath = filepath.Join(m.vpnDir(), "active"+ext)
+	if err := os.WriteFile(conn.cfgPath, configData, 0o600); err != nil {
 		return vpnStatusDTO{}, err
 	}
 
-	m.stopLocked() // tear down any existing connection first
+	m.stopActive() // tear down any existing connection first
 
-	ctx, cancel := context.WithCancel(context.Background())
-	argv := vpn.Command(cfgPath, m.vpnDir(), vpnMgmtPort)
-	proc, err := m.cmd.Start(ctx, argv[0], argv[1:]...)
-	if err != nil {
-		cancel()
-		return vpnStatusDTO{}, err
-	}
 	name := filepath.Base(strings.TrimSpace(filename))
 	if name == "" || name == "." {
-		name = "config.ovpn"
+		name = "config" + ext
 	}
-	conn := &vpnConn{
-		Name: name, Remote: info.Remote, Proto: info.Proto, Port: info.Port,
-		Status: vpnConnecting, StartedAt: m.now(), proc: proc, cancel: cancel,
+	conn.Name = name
+
+	ctx, cancel := context.WithCancel(context.Background())
+	conn.cancel = cancel
+
+	if kind == vpn.KindWireGuard {
+		up := vpn.WGUpCommand(conn.cfgPath)
+		if err := m.cmd.Run(ctx, up[0], up[1:]...); err != nil {
+			cancel()
+			return vpnStatusDTO{}, fmt.Errorf("wg-quick up failed: %w", err)
+		}
+	} else {
+		argv := vpn.Command(conn.cfgPath, m.vpnDir(), vpnMgmtPort)
+		proc, err := m.cmd.Start(ctx, argv[0], argv[1:]...)
+		if err != nil {
+			cancel()
+			return vpnStatusDTO{}, err
+		}
+		conn.proc = proc
+		go m.watchExit(conn, proc)
 	}
+
 	m.mu.Lock()
 	m.active = conn
 	m.mu.Unlock()
 
-	go m.watchExit(conn, proc)
 	go m.watchState(ctx, conn)
-	return m.statusOf(conn), nil
+	return m.Status(), nil
 }
 
 // watchExit marks the connection failed/disconnected when OpenVPN exits.
@@ -123,24 +161,22 @@ func (m *vpnManager) watchExit(conn *vpnConn, proc llmhost.Process) {
 	_ = proc.Wait()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.active != conn {
+	if m.active != conn || conn.Status == vpnDisconnected {
 		return
 	}
-	if conn.Status != vpnDisconnected {
-		if conn.Status == vpnConnected {
-			conn.Status = vpnDisconnected
-		} else {
-			conn.Status = vpnFailed
-			if conn.Err == "" {
-				conn.Err = "openvpn exited before the tunnel came up"
-			}
+	if conn.Status == vpnConnected {
+		conn.Status = vpnDisconnected
+	} else {
+		conn.Status = vpnFailed
+		if conn.Err == "" {
+			conn.Err = "openvpn exited before the tunnel came up"
 		}
 	}
 }
 
-// watchState polls the management interface until connected, failed, or ctx ends.
+// watchState polls the VPN's status until connected or ctx ends.
 func (m *vpnManager) watchState(ctx context.Context, conn *vpnConn) {
-	reader := m.newReader(vpnMgmtPort)
+	reader := m.newReader(conn)
 	every := m.pollEvery
 	if every <= 0 {
 		every = 2 * time.Second
@@ -155,7 +191,7 @@ func (m *vpnManager) watchState(ctx context.Context, conn *vpnConn) {
 		}
 		st, err := reader.State(ctx)
 		if err != nil {
-			continue // mgmt socket not up yet, or transient
+			continue
 		}
 		m.mu.Lock()
 		if m.active != conn || conn.Status == vpnDisconnected {
@@ -180,29 +216,39 @@ func (m *vpnManager) watchState(ctx context.Context, conn *vpnConn) {
 }
 
 // Stop disconnects the active connection.
-func (m *vpnManager) Stop() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.stopLocked()
-}
+func (m *vpnManager) Stop() bool { return m.stopActive() }
 
-func (m *vpnManager) stopLocked() bool {
-	if m.active == nil {
+// stopActive tears down the active connection (if any): cancels its context,
+// kills the OpenVPN process or runs `wg-quick down`, and clears it. The external
+// teardown runs outside the lock.
+func (m *vpnManager) stopActive() bool {
+	m.mu.Lock()
+	conn := m.active
+	if conn == nil {
+		m.mu.Unlock()
 		return false
 	}
-	if m.active.cancel != nil {
-		m.active.cancel()
+	conn.Status = vpnDisconnected
+	m.mu.Unlock()
+
+	if conn.cancel != nil {
+		conn.cancel()
 	}
-	if m.active.proc != nil {
-		_ = m.active.proc.Kill()
+	if conn.Kind == vpn.KindWireGuard {
+		down := vpn.WGDownCommand(conn.cfgPath)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = m.cmd.Run(ctx, down[0], down[1:]...)
+		cancel()
+	} else if conn.proc != nil {
+		_ = conn.proc.Kill()
 	}
-	m.active.Status = vpnDisconnected
 	return true
 }
 
 // vpnStatusDTO is the JSON view of the VPN connection.
 type vpnStatusDTO struct {
 	Active    bool   `json:"active"`
+	Kind      string `json:"kind,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Remote    string `json:"remote,omitempty"`
 	Proto     string `json:"proto,omitempty"`
@@ -218,9 +264,9 @@ func (m *vpnManager) statusOf(conn *vpnConn) vpnStatusDTO {
 		return vpnStatusDTO{Active: false, Status: vpnDisconnected}
 	}
 	return vpnStatusDTO{
-		Active: conn.Status != vpnDisconnected, Name: conn.Name, Remote: conn.Remote,
-		Proto: conn.Proto, Port: conn.Port, Status: conn.Status, LocalIP: conn.LocalIP,
-		Err: conn.Err, StartedAt: conn.StartedAt,
+		Active: conn.Status != vpnDisconnected, Kind: string(conn.Kind), Name: conn.Name,
+		Remote: conn.Remote, Proto: conn.Proto, Port: conn.Port, Status: conn.Status,
+		LocalIP: conn.LocalIP, Err: conn.Err, StartedAt: conn.StartedAt,
 	}
 }
 
@@ -261,4 +307,16 @@ func (r *ovpnMgmtReader) State(ctx context.Context) (vpn.State, error) {
 		return vpn.State{}, errors.New("no state line from management interface")
 	}
 	return last, nil
+}
+
+// wgShowReader runs `wg show <iface> dump` and parses the result.
+type wgShowReader struct{ iface string }
+
+func (r *wgShowReader) State(ctx context.Context) (vpn.State, error) {
+	argv := vpn.WGShowCommand(r.iface)
+	out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).Output()
+	if err != nil {
+		return vpn.State{}, err
+	}
+	return vpn.ParseWGStatus(string(out)), nil
 }
