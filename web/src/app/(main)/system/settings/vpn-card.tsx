@@ -14,6 +14,7 @@ import { Switch } from "@/components/ui/switch";
 // Mirrors the backend vpnStatusDTO (server/vpn_manager.go).
 type VpnStatus = {
   active: boolean;
+  kind?: string;
   name?: string;
   remote?: string;
   proto?: string;
@@ -105,13 +106,16 @@ export function VpnCard() {
           CTF VPN
         </CardTitle>
         <CardDescription>
-          Upload a CTF .ovpn config (HackTheBox / TryHackMe / events) to connect OpenVPN and reach the target network.
-          Requires the server to run with NET_ADMIN and /dev/net/tun.
+          Upload a CTF VPN config — OpenVPN (.ovpn) or WireGuard (.conf), from HackTheBox / TryHackMe / events — to
+          connect and reach the target network. Requires the server to run with NET_ADMIN and /dev/net/tun.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="space-y-2">
-          <Badge variant={statusVariant(status.status)}>{status.status}</Badge>
+          <div className="flex items-center gap-2">
+            <Badge variant={statusVariant(status.status)}>{status.status}</Badge>
+            {status.kind && <span className="text-muted-foreground text-xs uppercase">{status.kind}</span>}
+          </div>
           {status.name && <div className="text-sm">Config: {status.name}</div>}
           {status.remote && (
             <div className="text-muted-foreground text-xs">
@@ -124,7 +128,7 @@ export function VpnCard() {
         </div>
 
         <div className="space-y-1.5">
-          <Label>OpenVPN config (.ovpn)</Label>
+          <Label>VPN config (.ovpn or .conf)</Label>
           <input
             ref={inputRef}
             type="file"

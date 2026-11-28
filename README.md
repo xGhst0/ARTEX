@@ -306,24 +306,27 @@ what is built vs. deferred.
 
 ## CTF VPN
 
-CTF platforms hand out a VPN config (`.ovpn`) to reach the target network. In
-**System → Settings → CTF VPN**, upload the `.ovpn` and ARTEX connects OpenVPN and
-shows the live status — connecting → connected, the assigned tunnel IP, and the VPN
-server — with a one-click **Disconnect**. One VPN is active at a time.
+CTF platforms hand out a VPN config to reach the target network. In
+**System → Settings → CTF VPN**, upload it — **OpenVPN** (`.ovpn`) or **WireGuard**
+(`.conf`), auto-detected — and ARTEX connects and shows the live status: connecting
+→ connected, the assigned tunnel IP, and the VPN server, with a one-click
+**Disconnect**. One VPN is active at a time.
 
-OpenVPN runs as the ARTEX server process (not the sandboxed agent), so it needs
-`CAP_NET_ADMIN` and `/dev/net/tun`:
+The VPN runs as the ARTEX server process (not the sandboxed agent), so it needs
+`CAP_NET_ADMIN` and `/dev/net/tun` (and the client installed: `openvpn`, or
+`wireguard-tools` for `.conf`):
 
 - **Docker** — uncomment the `cap_add: [NET_ADMIN]` and `devices: [/dev/net/tun]`
   lines on the `artex` service in `docker-compose.yml`.
 - **Binary on a host (e.g. Kali)** — run as root, or
-  `sudo setcap cap_net_admin+ep ./artex` with OpenVPN installed and the `tun`
-  module loaded.
+  `sudo setcap cap_net_admin+ep ./artex`, with the client installed
+  (`apt install openvpn wireguard-tools`) and the `tun` module loaded.
 
-> **Uploaded configs can run code as root.** An `.ovpn` with `up`/`down` script
-> directives (under `script-security 2`) executes commands as root. ARTEX inspects
-> each upload and **refuses** one that carries them unless you explicitly allow
-> scripts — only do that for a config you trust. See [docs/VPN.md](docs/VPN.md).
+> **Uploaded configs can run code as root.** OpenVPN `up`/`down` (under
+> `script-security 2`) and WireGuard `PreUp`/`PostUp`/… execute commands as root.
+> ARTEX inspects each upload and **refuses** one that carries them unless you
+> explicitly allow scripts — only do that for a config you trust. See
+> [docs/VPN.md](docs/VPN.md).
 
 ---
 
