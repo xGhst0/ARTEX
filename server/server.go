@@ -167,6 +167,9 @@ type Server struct {
 	// a remote GPU box over SSH, then register it as an OpenAI profile).
 	vllm *vllmManager
 
+	// vpn runs a single OpenVPN client (a CTF .ovpn) and reports its status.
+	vpn *vpnManager
+
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
 	archiveWake     chan struct{}
@@ -220,6 +223,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// vLLM/Vast.ai bring-up manager: runs the handler and registers healthy
 	// endpoints as OpenAI profiles.
 	s.vllm = newVLLMManager(llmhost.NewRunner(), s.RegisterVLLMProfile)
+	// VPN handler: run a CTF .ovpn and report status. OpenVPN runs as the server
+	// process (needs NET_ADMIN + /dev/net/tun), never the sandboxed agent.
+	s.vpn = newVPNManager(llmhost.ExecCommander{}, m.dir)
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
 	// and again on every policy save (saveLLMRetryPolicy).
 	s.applyRetryPolicy()
@@ -1060,6 +1066,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm/vllm", s.vllmStart)
 	mux.HandleFunc("GET /api/llm/vllm", s.vllmList)
 	mux.HandleFunc("DELETE /api/llm/vllm/{id}", s.vllmStop)
+	// CTF VPN handler (upload a .ovpn, connect, status)
+	mux.HandleFunc("POST /api/vpn", s.vpnStart)
+	mux.HandleFunc("GET /api/vpn", s.vpnStatus)
+	mux.HandleFunc("DELETE /api/vpn", s.vpnStop)
 	mux.HandleFunc("GET /api/llm/retry-policy", s.pgGetLLMRetryPolicy)
 	mux.HandleFunc("POST /api/llm/retry-policy", s.pgSaveLLMRetryPolicy)
 	mux.HandleFunc("GET /api/llm/pool", s.pgLLMPoolStatus)
