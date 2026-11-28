@@ -51,20 +51,40 @@ a `ctf` task must supply a usable flag spec (a `flag_format` and/or at least one
 hash), a bad regex or hash fails fast with `ErrCTFConfig`, and the category hint
 is canonicalised (unknown → empty, so triage infers it at run time).
 
-## Not yet wired (next phase)
+## Solver and submit_flag (built)
 
-- `agent/solver.go`: the single-conversation chain loop (recon → exploit →
-  privesc → read flag) that runs the whole box in one agent run instead of a
-  planner round per step.
-- The `submit_flag` tool handler in the agent tool catalog (its decision core,
-  `ctf.Matcher`, is done and tested).
-- Engine dispatch for `mode=ctf`: seed one flag goal, skip goal decomposition,
-  skip planner rounds and dual-graph write-back, run the solver to flag / budget /
-  deadline, emit the flag report.
-- Triage-driven skill loading and model-tier routing.
+- **`agent.Solver`** (`agent/solver.go`) — the single-conversation chain loop. It
+  reuses the Worker's agentcore wiring (default tools minus MultiEdit/Glob/Grep,
+  WebFetch through the recording proxy, Bash proxy env, compaction, spill, the
+  untrusted-output boundary, `permission.ModeBypass`) but runs the **whole** box in
+  one run with a CTF role prompt and no dual-graph write-back. `Solve(...)` returns
+  a `SolveResult` (captured flags + terminal reason); `SolveResult.Report(...)`
+  renders the `ctf.FlagReport`.
+- **`agent.NewSubmitFlagTool`** (`agent/submit_flag.go`) — the deterministic
+  `submit_flag` tool built on the norma `tool.Spec`/`Build` API. It validates the
+  candidate with `ctf.Matcher` (no LLM round), records a valid capture through a
+  `FlagSink`, tells the model to stop on ACCEPTED and to keep working on REJECTED,
+  and needs no approval (it reaches nothing outside the process). The first valid
+  flag ends a single-flag box.
 
-These need a live target, Postgres and an LLM to test end to end, so they land
-with their own acceptance runs rather than on top of this phase.
+Both compile and are unit-tested (`agent/submit_flag_test.go`,
+`agent/solver.go`'s matcher/report path, plus the `ctf` package tests).
+
+## Not yet wired (final integration)
+
+- **Engine `mode=ctf` dispatch.** The engine builds a planner/worker per run through
+  a server-installed resolver (`Engine.snapshotFor` → `e.resolve`, wired in
+  `server/task_llm.go` with the Manager's provider runtime). CTF mode needs a
+  parallel solver resolver + a single-run `ctfSolveLoop` that builds the matcher
+  from the task's flag fields, runs `Solver.Solve` once, persists the captured flag
+  and marks the task done. That rewires the live task goroutine model and must be
+  verified against a real Postgres + LLM + box, so it is deliberately not landed
+  blind in this phase.
+- Task-create API/UI exposure of the CTF fields (backend plumbing is done).
+- Triage-driven skill loading and model-tier routing (Phase 2).
+
+These need a live target, Postgres and an LLM to test end to end, so they land with
+their own acceptance runs rather than on top of this phase.
 
 ## Scope / authorization
 
