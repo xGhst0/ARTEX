@@ -225,6 +225,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		b := s.agentsForTask(t)
 		return b.pl, b.wk
 	})
+	// CTF-mode tasks run a single solver instead of the planner/worker pair. It
+	// rides the worker runtime, so its availability tracks the worker's.
+	s.engine.SetSolverResolver(func(t *Task) *agent.Solver {
+		if !s.taskRuntimeAvailable(t, "worker") {
+			return nil
+		}
+		return s.agentsForTask(t).solver
+	})
 	// Global readiness (Ready()/llm_configured): a global active LLM provider is
 	// installed. Task-level runnability is separate (ReadyFor → the resolver above).
 	s.engine.SetReadiness(func() bool {
@@ -1792,6 +1800,13 @@ type createTaskReq struct {
 	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets, opt-in; omitted/null = off
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
+	// CTF mode (redesign phase 1). Mode "ctf" runs a single solver that captures
+	// the flag instead of the dual-graph pentest loop; "" or "pentest" = default.
+	// In ctf mode a flag_format regex and/or flag_hashes are required.
+	Mode        string   `json:"mode,omitempty"`
+	FlagFormat  string   `json:"flag_format,omitempty"`
+	FlagHashes  []string `json:"flag_hashes,omitempty"`
+	CTFCategory string   `json:"ctf_category,omitempty"` // triage hint (web|pwn|crypto|rev|forensics|recon|misc); empty = inferred
 	// InterceptRules: task-level asset interception/allow rules (entered at creation, stored in task_intercept_rules, never the global table).
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 	// Credentials: test accounts declared at creation (#3). An empty password means
@@ -1867,8 +1882,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		InterceptRules:  interceptRules,
 		LLMRotate:       req.LLMRotate,
 		TargetGate:      req.TargetGate,
+		Mode:            req.Mode,
+		FlagFormat:      req.FlagFormat,
+		FlagHashes:      req.FlagHashes,
+		CTFCategory:     req.CTFCategory,
 	})
 	if err != nil {
+		if errors.Is(err, db.ErrCTFConfig) {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
 			writeErr(w, 400, "task category not found or invalid")
 			return

@@ -41,10 +41,16 @@ type Task struct {
 	PinnedAt     int64  `json:"pinned_at,omitempty"`
 	Description  string `json:"description"`
 	Goal         string `json:"goal"`
-	CreatedAt    int64  `json:"created_at"`
-	CompletedAt  int64  `json:"completed_at,omitempty"` // unix seconds when a terminal state was reached; 0 = not finished
-	Paused       bool   `json:"paused"`
-	Queued       bool   `json:"queued"` // parked by the concurrency cap, waiting for a free slot to auto-start; true = not started yet
+	// CTF mode (redesign phase 1). Mode is "pentest" (default) or "ctf"; the flag
+	// fields drive the solver's matcher in ctf mode and are empty otherwise.
+	Mode        string   `json:"mode,omitempty"`
+	FlagFormat  string   `json:"flag_format,omitempty"`
+	FlagHashes  []string `json:"flag_hashes,omitempty"`
+	CTFCategory string   `json:"ctf_category,omitempty"`
+	CreatedAt   int64    `json:"created_at"`
+	CompletedAt int64    `json:"completed_at,omitempty"` // unix seconds when a terminal state was reached; 0 = not finished
+	Paused      bool     `json:"paused"`
+	Queued      bool     `json:"queued"` // parked by the concurrency cap, waiting for a free slot to auto-start; true = not started yet
 	// QueuedAt is an internal Unix-nanosecond ordering key. It is deliberately
 	// finer than CreatedAt so several tasks enqueued in the same second retain
 	// their real FIFO order.
@@ -1022,6 +1028,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CategoryID: cloneInt64Ptr(pt.CategoryID), CategoryName: pt.CategoryName,
 		PinnedAt:    unixOrZero(pt.PinnedAt),
 		Description: pt.Description, Goal: pt.Goal, CreatedAt: pt.CreatedAt.Unix(), Paused: pt.Paused, Queued: pt.Queued,
+		Mode: pt.Mode, FlagFormat: pt.FlagFormat, FlagHashes: append([]string(nil), pt.FlagHashes...), CTFCategory: pt.CTFCategory,
 		QueuedAt: unixNanoOrZero(pt.QueuedAt), QueueMode: pt.QueueMode,
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
 		LLMProfileID:  pt.LLMProfileID,
