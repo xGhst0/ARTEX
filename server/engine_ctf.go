@@ -4,9 +4,11 @@ import (
 	"context"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/ctf"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -78,8 +80,19 @@ func (e *Engine) runCTFSolve(ctx context.Context, t *Task, solver *agent.Solver)
 	workCtx := intercept.WithTaskContext(ectx, t.ID, "solver", emit)
 	workCtx = intercept.WithTargetScope(workCtx, t.targetScope(intercept.DefaultTargetWaitBound))
 
+	// Triage (deterministic): pick the category from the operator hint and load
+	// only the matching skill playbooks into the solver's context. Cheap, no LLM
+	// round; keeps the context small (the main token lever).
+	triage := ctf.Classify(ctf.Fingerprint{Hint: ctf.Category(t.CTFCategory)})
+	var playbooks string
+	if dir, derr := config.SkillDir(); derr == nil {
+		playbooks = ctf.LoadPlaybooks(dir, triage.Skills)
+	}
+	e.emitActivity(t, db.Activity{Worker: "solver", Kind: "text",
+		Summary: "ctf triage: category=" + string(triage.Category) + " skills=" + strings.Join(triage.Skills, ",")})
+
 	e.BeginLLMCall(t.ID)
-	res, solveErr := solver.Solve(workCtx, "solver", wTaskID, matcher, t.Goal, t.FlagFormat, t.Guard.Hooks(), emit)
+	res, solveErr := solver.Solve(workCtx, "solver", wTaskID, matcher, t.Goal, t.FlagFormat, playbooks, t.Guard.Hooks(), emit)
 	e.EndLLMCall(t.ID)
 	if solveErr != nil {
 		log.Printf("[ctf] task %s solve error: %v", t.ID, solveErr)

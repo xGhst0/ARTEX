@@ -134,7 +134,7 @@ Capturing the flag:
 // ctx. hooks (the task's Guard) gates tool calls; may be nil. emit, if non-nil,
 // receives each execution step. m must be configured (a flag format and/or
 // hashes); goal and flagFormat describe the objective to the model.
-func (s *Solver) Solve(ctx context.Context, name string, taskID int64, m *ctf.Matcher, goal, flagFormat string, hooks harness.HookRunner, emit func(db.Activity)) (SolveResult, error) {
+func (s *Solver) Solve(ctx context.Context, name string, taskID int64, m *ctf.Matcher, goal, flagFormat, playbooks string, hooks harness.HookRunner, emit func(db.Activity)) (SolveResult, error) {
 	box := &flagBox{}
 	runDir := ensureRunDir(s.workDir, taskID, 0)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID})
@@ -144,9 +144,14 @@ func (s *Solver) Solve(ctx context.Context, name string, taskID int64, m *ctf.Ma
 	base = append(base, NewSubmitFlagTool(m, goal, box.add))
 	tools := withWebFetch(ctx, base, s.proxyAddr, s.proxyCACert)
 
+	sys := solverSystem(goal, flagFormat, runDir)
+	if strings.TrimSpace(playbooks) != "" {
+		// Triage-selected playbooks (data for the model, framed as tactics).
+		sys += "\n\n" + playbooks
+	}
 	opts := agentcore.Options{
 		Provider:       s.prov,
-		SystemPrompt:   []string{solverSystem(goal, flagFormat, runDir)},
+		SystemPrompt:   []string{sys},
 		Tools:          tools,
 		PermissionMode: permission.ModeBypass,
 		BashEnv:        proxyEnv(s.proxyAddr, s.proxyCACert),

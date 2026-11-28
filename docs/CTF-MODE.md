@@ -96,11 +96,32 @@ Full end-to-end solving (recon → exploit → flag on a real box) still needs a
 Postgres + LLM + authorized target to exercise; that is an acceptance run, not a
 code gate.
 
-## Not yet wired (Phase 2+)
+## Triage-driven skill loading (Phase 2 — built)
 
-- Triage-driven skill loading (`ctf.Classify` is built and tested; it is not yet
-  consulted to load `SKILL.md` playbooks into the solver context).
-- Model-tier routing (cheap tier for recon/parse, strong tier for exploit).
+The solver no longer carries every playbook. Before the run, `ctfSolveLoop`
+triages the box with `ctf.Classify(Fingerprint{Hint: task.ctf_category})` and loads
+only the matching `SKILL.md` playbooks into the solver's system prompt via
+`ctf.LoadPlaybooks(SkillDir, plan.Skills)` — deterministic, no LLM round, keeping
+the context small (the main token lever). The selected category and skills are
+emitted as a triage activity.
+
+Playbooks live under `skills/ctf-*` (`ctf-recon`, `ctf-web`, `ctf-pwn`,
+`ctf-crypto`, `ctf-rev`, `ctf-forensics`, `ctf-privesc`) — concise,
+authorized-use tactics per category. `LoadPlaybooks` strips frontmatter and skips
+missing skills, and is unit-tested; `Classify` was already tested in Phase 0.
+
+Today the fingerprint is the operator's `ctf_category` hint; enriching it from an
+initial recon pass (ports/services/banners, which `Fingerprint` already supports)
+is a later refinement.
+
+## Not yet wired
+
+- **Model-tier routing** (cheap tier for recon/parse, strong for exploit). The
+  solver is one `agentcore` session with a single Provider, so true per-step tier
+  switching needs either multiple sessions or a routing Provider wrapper — an
+  architectural change. And triage is already deterministic (no cheap LLM step to
+  route yet), so there is no bite point until a separate recon-LLM step exists.
+  Deferred deliberately rather than added as untested plumbing.
 - Web UI toggle for CTF mode on the task-create form (the API accepts the fields).
 - Multi-flag boxes (the solver ends on the first valid flag today).
 
