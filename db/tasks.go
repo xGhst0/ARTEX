@@ -6,19 +6,68 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/ctf"
 )
+
+// ErrCTFConfig reports an invalid CTF-mode task configuration (unknown mode,
+// missing flag spec, or an unparseable flag format / hash).
+var ErrCTFConfig = errors.New("invalid ctf task configuration")
+
+// resolveCTFOptions validates and normalises the CTF-mode fields of a task
+// create request. An empty mode is "pentest" and the flag fields are cleared.
+// In "ctf" mode a usable flag spec (a flag_format regex and/or flag_hashes) is
+// required, the format is checked for a valid regex, and the category hint is
+// canonicalised (empty when unrecognised, so triage infers it at run time).
+func resolveCTFOptions(opts TaskCreateOptions) (mode, flagFormat string, flagHashes []string, ctfCategory string, err error) {
+	mode = strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		mode = "pentest"
+	}
+	if mode != "pentest" && mode != "ctf" {
+		return "", "", nil, "", fmt.Errorf("%w: unknown mode %q", ErrCTFConfig, opts.Mode)
+	}
+	if mode != "ctf" {
+		return mode, "", []string{}, "", nil
+	}
+	flagFormat = strings.TrimSpace(opts.FlagFormat)
+	flagHashes = make([]string, 0, len(opts.FlagHashes))
+	for _, h := range opts.FlagHashes {
+		if h = strings.TrimSpace(h); h != "" {
+			flagHashes = append(flagHashes, h)
+		}
+	}
+	// NewMatcher both validates the regex/hash shapes and tells us whether the
+	// spec can validate anything at all.
+	m, mErr := ctf.NewMatcher(flagFormat, flagHashes)
+	if mErr != nil {
+		return "", "", nil, "", fmt.Errorf("%w: %v", ErrCTFConfig, mErr)
+	}
+	if !m.Configured() {
+		return "", "", nil, "", fmt.Errorf("%w: ctf mode needs a flag_format or at least one flag hash", ErrCTFConfig)
+	}
+	ctfCategory = ctf.NormalizeCategory(opts.CTFCategory)
+	return mode, flagFormat, flagHashes, ctfCategory, nil
+}
 
 // Task is a row in the task registry (1:1 with an exploration).
 type Task struct {
-	ID            int64      `json:"id"`
-	Name          string     `json:"name"` // optional task name; empty=unnamed
-	CategoryID    *int64     `json:"category_id,omitempty"`
-	CategoryName  string     `json:"category_name,omitempty"`
-	Pinned        bool       `json:"pinned"`
-	PinnedAt      *time.Time `json:"pinned_at,omitempty"`
-	Description   string     `json:"description"`
-	Goal          string     `json:"goal"`
+	ID           int64      `json:"id"`
+	Name         string     `json:"name"` // optional task name; empty=unnamed
+	CategoryID   *int64     `json:"category_id,omitempty"`
+	CategoryName string     `json:"category_name,omitempty"`
+	Pinned       bool       `json:"pinned"`
+	PinnedAt     *time.Time `json:"pinned_at,omitempty"`
+	Description  string     `json:"description"`
+	Goal         string     `json:"goal"`
+	// CTF mode (redesign phase 0). Mode is "pentest" (default) or "ctf". The flag
+	// fields are only meaningful in ctf mode; the pentest path ignores them.
+	Mode          string     `json:"mode,omitempty"`
+	FlagFormat    string     `json:"flag_format,omitempty"`
+	FlagHashes    []string   `json:"flag_hashes,omitempty"`
+	CTFCategory   string     `json:"ctf_category,omitempty"`
 	ExplorationID int64      `json:"exploration_id"`
 	Status        string     `json:"status"`
 	Paused        bool       `json:"paused"`
@@ -179,6 +228,13 @@ type TaskCreateOptions struct {
 	LLMRotate *bool
 	// TargetGate opts the task into the approval gate for asset targets; nil = off.
 	TargetGate *bool
+	// CTF mode (redesign phase 0). Mode is "" or "pentest" (default) or "ctf".
+	// In ctf mode a flag_format regex and/or flag_hashes are required; CTFCategory
+	// is an optional operator triage hint (web|pwn|crypto|rev|forensics|recon|misc).
+	Mode        string
+	FlagFormat  string
+	FlagHashes  []string
+	CTFCategory string
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -242,9 +298,18 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	if opts.PlanQuietMode != nil {
 		quietMode = *opts.PlanQuietMode
 	}
+	mode, flagFormat, flagHashes, ctfCategory, err := resolveCTFOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	flagHashesJSON, err := json.Marshal(flagHashes)
+	if err != nil {
+		return nil, err
+	}
 	t := &Task{
 		Name: opts.Name, CategoryID: opts.CategoryID, CategoryName: categoryName,
 		Description: description, Goal: goal, ExplorationID: expID,
+		Mode: mode, FlagFormat: flagFormat, FlagHashes: flagHashes, CTFCategory: ctfCategory,
 		LLMProfileID: active, ActiveLLMProfileID: active,
 		LLMProfileIDs:  append([]int64(nil), opts.LLMProfileIDs...),
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
@@ -260,9 +325,9 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	t.LLMRotate = rotate
 	t.TargetGate = opts.TargetGate != nil && *opts.TargetGate
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate, mode, flag_format, flag_hashes, ctf_category)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, quietMode, coverageEnabled, rotate, t.TargetGate, mode, flagFormat, string(flagHashesJSON), ctfCategory).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
